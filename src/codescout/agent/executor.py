@@ -200,6 +200,7 @@ class PlanExecutor:
         str,
         float,
         ExecutionOutcome | None,
+        bool,
     ]:
         attempts: list[StepAttemptRecord] = []
         max_additional_retries = (
@@ -210,6 +211,8 @@ class PlanExecutor:
         final_result: ToolResult | None = None
         last_error = "Unknown tool failure"
         last_error_type = "ToolError"
+        last_retryable = True
+        last_allow_replan = True
         step_started = time.perf_counter()
 
         for attempt_idx in range(1, max_additional_retries + 2):
@@ -238,6 +241,7 @@ class PlanExecutor:
                         error=budget_msg,
                         error_type="BudgetExhausted",
                     ),
+                    False,
                 )
 
             usage.executed_steps += 1
@@ -289,6 +293,8 @@ class PlanExecutor:
 
             last_error = result.error or "Tool returned failure without message"
             last_error_type = err_type or "ToolError"
+            last_retryable = bool(result.data.get("_retryable", True))
+            last_allow_replan = bool(result.data.get("_allow_replan", True))
             self._emit(
                 EventType.STEP_FAILED,
                 run_id,
@@ -299,9 +305,13 @@ class PlanExecutor:
                     "tool_name": step.tool_name,
                     "attempt": attempt_idx,
                     "error_type": last_error_type,
+                    "retryable": last_retryable,
                     "duration_ms": result.duration_ms,
                 },
             )
+
+            if not last_retryable:
+                break
 
             if attempt_idx <= max_additional_retries:
                 step.retry_count = attempt_idx
@@ -319,7 +329,7 @@ class PlanExecutor:
                     },
                 )
 
-        if final_result is None and step.fallback_tool is not None:
+        if final_result is None and last_retryable and step.fallback_tool is not None:
             budget_msg = self._budget_remaining(run_id, step.id, budget, usage, run_started)
             if budget_msg is not None:
                 step.status = StepStatus.FAILED
@@ -345,6 +355,7 @@ class PlanExecutor:
                         error=budget_msg,
                         error_type="BudgetExhausted",
                     ),
+                    False,
                 )
 
             usage.executed_steps += 1
@@ -399,8 +410,17 @@ class PlanExecutor:
             else:
                 last_error = fb_result.error or last_error
                 last_error_type = fb_err_type or last_error_type
+                last_allow_replan = bool(fb_result.data.get("_allow_replan", last_allow_replan))
 
-        return attempts, final_result, last_error, last_error_type, step_started, None
+        return (
+            attempts,
+            final_result,
+            last_error,
+            last_error_type,
+            step_started,
+            None,
+            last_allow_replan,
+        )
 
     async def execute_plan(
         self,
@@ -467,6 +487,7 @@ class PlanExecutor:
                     last_error_type,
                     step_started,
                     budget_outcome,
+                    allow_replan,
                 ) = await self._run_step_attempts(
                     run_id=run_id,
                     plan=plan,
@@ -605,7 +626,7 @@ class PlanExecutor:
                 total_duration_ms=total_step_ms,
             )
 
-            if step.failure_policy == FailurePolicy.RETRY_AND_REPLAN:
+            if step.failure_policy == FailurePolicy.RETRY_AND_REPLAN and allow_replan:
                 return ExecutionOutcome(
                     status="replan_needed",
                     workspace_path=workspace_path,
@@ -613,7 +634,10 @@ class PlanExecutor:
                     error=last_error,
                     error_type=last_error_type,
                 )
-            if step.failure_policy in (FailurePolicy.RETRY_AND_ABORT, FailurePolicy.ABORT):
+            if (
+                step.failure_policy in (FailurePolicy.RETRY_AND_ABORT, FailurePolicy.ABORT)
+                or not allow_replan
+            ):
                 return ExecutionOutcome(
                     status="aborted",
                     workspace_path=workspace_path,

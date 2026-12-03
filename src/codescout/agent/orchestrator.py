@@ -1229,38 +1229,87 @@ class AgentOrchestrator:
                         run_id, fsm, intake, usage, run_started
                     )
                 except PlannerProviderError as exc:
-                    terminal_error = redact_secrets(str(exc), secrets=self._secrets)
-                    fsm.transition(AgentState.FAILED, reason=terminal_error)
-                    self._emit(
-                        EventType.RUN_FAILED,
-                        run_id,
-                        state=AgentState.FAILED,
-                        message=terminal_error,
-                        payload={"error_type": type(exc).__name__},
-                    )
-                    diag_ev, diag_report, diag_md = await self._build_diagnostic_report(
-                        run_id=run_id,
-                        intake=intake,
-                        status=AgentState.FAILED,
-                        step_records=step_records,
-                        usage=usage,
-                        extra_limitations=[*reflection_notes, terminal_error],
-                    )
-                    return self._build_run_result(
-                        run_id=run_id,
-                        intake=intake,
-                        fsm=fsm,
-                        usage=usage,
-                        step_records=step_records,
-                        active_plan=active_plan,
-                        run_started=run_started,
-                        evidence=diag_ev,
-                        report=diag_report,
-                        markdown=diag_md,
-                        clarification_question=clarification_question,
-                        clarification_answer=clarification_answer,
-                        assumptions=assumptions,
-                        error=terminal_error,
+                    safe_exc = redact_secrets(str(exc), secrets=self._secrets)
+                    if intake.is_ambiguous and intake.repository_url is None:
+                        logger.warning(
+                            "Planner failed on ambiguous goal without repository URL; "
+                            "falling back to user clarification (%s)",
+                            safe_exc,
+                            extra={"run_id": run_id},
+                        )
+                        fallback_rationale = (
+                            "Goal lacks a valid public GitHub repository URL; "
+                            "requesting clarification after planner failure."
+                        )
+                        self._emit(
+                            EventType.PLANNING_COMPLETED,
+                            run_id,
+                            state=fsm.state,
+                            message="Planner returned 'clarify'",
+                            payload={"kind": "clarify", "rationale": fallback_rationale},
+                        )
+                        decision = PlannerDecision(
+                            kind="clarify",
+                            clarification_question=intake.clarification_reason
+                            or (
+                                "No GitHub repository URL was found in your goal. "
+                                "Please provide a public URL like https://github.com/<owner>/<repo>."
+                            ),
+                            rationale=fallback_rationale,
+                        )
+                        plan_budget_err = None
+                    else:
+                        terminal_error = safe_exc
+                        fsm.transition(AgentState.FAILED, reason=terminal_error)
+                        self._emit(
+                            EventType.RUN_FAILED,
+                            run_id,
+                            state=AgentState.FAILED,
+                            message=terminal_error,
+                            payload={"error_type": type(exc).__name__},
+                        )
+                        diag_ev, diag_report, diag_md = await self._build_diagnostic_report(
+                            run_id=run_id,
+                            intake=intake,
+                            status=AgentState.FAILED,
+                            step_records=step_records,
+                            usage=usage,
+                            extra_limitations=[*reflection_notes, terminal_error],
+                        )
+                        return self._build_run_result(
+                            run_id=run_id,
+                            intake=intake,
+                            fsm=fsm,
+                            usage=usage,
+                            step_records=step_records,
+                            active_plan=active_plan,
+                            run_started=run_started,
+                            evidence=diag_ev,
+                            report=diag_report,
+                            markdown=diag_md,
+                            clarification_question=clarification_question,
+                            clarification_answer=clarification_answer,
+                            assumptions=assumptions,
+                            error=terminal_error,
+                        )
+
+                if (
+                    decision is not None
+                    and intake.is_ambiguous
+                    and intake.repository_url is None
+                    and decision.kind != "clarify"
+                ):
+                    decision = PlannerDecision(
+                        kind="clarify",
+                        clarification_question=intake.clarification_reason
+                        or (
+                            "No GitHub repository URL was found in your goal. "
+                            "Please provide a public URL like https://github.com/<owner>/<repo>."
+                        ),
+                        rationale=(
+                            "Goal lacks a valid public GitHub repository URL; "
+                            "clarification required before execution planning."
+                        ),
                     )
 
                 if decision is None:

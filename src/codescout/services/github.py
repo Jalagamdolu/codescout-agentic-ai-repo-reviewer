@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -11,6 +15,7 @@ import httpx
 
 from codescout.logging import get_logger
 from codescout.models.tools_io import GitHubRepoMetadata, GitHubUrlParts
+from codescout.redaction import redact_secrets
 
 logger = get_logger("services.github")
 
@@ -24,6 +29,25 @@ _REF_RE = re.compile(r"^[A-Za-z0-9._/\-]+$")
 
 class GitHubClientError(RuntimeError):
     """Raised when GitHub URL validation, metadata lookup, or download fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retryable: bool = True,
+        allow_replan: bool = True,
+        rate_limit_remaining: int | None = None,
+        retry_after_seconds: int | None = None,
+        rate_limit_reset_at: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.retryable = retryable
+        self.allow_replan = allow_replan
+        self.rate_limit_remaining = rate_limit_remaining
+        self.retry_after_seconds = retry_after_seconds
+        self.rate_limit_reset_at = rate_limit_reset_at
+        super().__init__(message)
 
 
 def parse_github_url(raw_url: str) -> GitHubUrlParts:
@@ -91,10 +115,15 @@ class GitHubClient:
         connect_timeout: float = 10.0,
         request_timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_rate_limit_wait_seconds: float = 2.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self._token = token.strip() if token else None
+        cleaned = token.strip() if token else ""
+        self._token = cleaned or None
         self._timeout = httpx.Timeout(request_timeout, connect=connect_timeout)
         self._transport = transport
+        self._max_rate_limit_wait_seconds = max(0.0, float(max_rate_limit_wait_seconds))
+        self._sleep_fn = sleep_fn
 
     def _api_headers(self) -> dict[str, str]:
         headers = {
@@ -115,17 +144,128 @@ class GitHubClient:
         )
 
     @staticmethod
-    def _raise_for_status(response: httpx.Response, context_label: str) -> None:
+    def _parse_int_header(value: str | None) -> int | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return int(stripped) if stripped.isdigit() else None
+
+    @staticmethod
+    def _format_reset_timestamp(reset_epoch: int | None) -> tuple[str | None, int | None]:
+        if reset_epoch is None or reset_epoch <= 0:
+            return None, None
+        reset_iso = datetime.fromtimestamp(reset_epoch, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        wait_seconds = max(0, reset_epoch - int(time.time()))
+        return reset_iso, wait_seconds
+
+    def _extract_api_message(self, response: httpx.Response) -> str:
+        raw_msg = ""
+        try:
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("message"), str):
+                raw_msg = payload["message"]
+        except ValueError:
+            raw_msg = ""
+        cleaned = " ".join(raw_msg.split())[:200]
+        secrets = (self._token,) if self._token else ()
+        return redact_secrets(cleaned, secrets=secrets)
+
+    def _transient_rate_limit_wait(self, response: httpx.Response) -> float | None:
+        """Return bounded wait duration only for short Retry-After throttles with remaining > 0."""
+        if response.status_code not in (403, 429):
+            return None
+        remaining = self._parse_int_header(response.headers.get("X-RateLimit-Remaining"))
+        retry_after = self._parse_int_header(response.headers.get("Retry-After"))
+        if remaining == 0:
+            return None
+        if retry_after is not None and 0 < retry_after <= self._max_rate_limit_wait_seconds:
+            return float(retry_after)
+        return None
+
+    def _raise_for_status(self, response: httpx.Response, context_label: str) -> None:
         status = response.status_code
-        if status == 404:
-            raise GitHubClientError(f"{context_label} not found (HTTP 404)")
-        if status in (403, 429):
-            remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
+        if status < 400:
+            return
+
+        remaining_raw = response.headers.get("X-RateLimit-Remaining")
+        remaining_val = self._parse_int_header(remaining_raw)
+        reset_epoch = self._parse_int_header(response.headers.get("X-RateLimit-Reset"))
+        reset_iso, reset_wait = self._format_reset_timestamp(reset_epoch)
+        retry_after = self._parse_int_header(response.headers.get("Retry-After"))
+        api_msg = self._extract_api_message(response)
+
+        if status == 401:
+            detail = f" ({api_msg})" if api_msg else ""
             raise GitHubClientError(
-                f"GitHub API rate limit or access denied (HTTP {status}, remaining={remaining})"
+                "GitHub API authentication failed (HTTP 401): configured GITHUB_TOKEN was "
+                f"rejected as invalid or expired{detail}.",
+                status_code=401,
+                retryable=False,
+                allow_replan=False,
             )
-        if status >= 400:
-            raise GitHubClientError(f"GitHub API request failed with HTTP {status}")
+
+        if status == 404:
+            raise GitHubClientError(
+                f"{context_label} not found or inaccessible (HTTP 404). Verify the repository "
+                "URL is valid and public, or configure GITHUB_TOKEN for private access.",
+                status_code=404,
+                retryable=False,
+                allow_replan=True,
+            )
+
+        if status in (403, 429):
+            remaining_str = remaining_raw.strip() if remaining_raw else "unknown"
+            is_rate_limit = (
+                status == 429
+                or remaining_val == 0
+                or "rate limit" in api_msg.lower()
+                or retry_after is not None
+            )
+            details: list[str] = [f"remaining={remaining_str}"]
+            if retry_after is not None:
+                details.append(f"retry_after={retry_after}s")
+            if reset_iso is not None:
+                wait_hint = f" (~{reset_wait}s)" if reset_wait is not None else ""
+                details.append(f"reset={reset_iso}{wait_hint}")
+
+            if is_rate_limit:
+                auth_hint = (
+                    "Configure GITHUB_TOKEN in environment settings to raise API limits "
+                    "(unauthenticated requests share 60 req/hr per IP)."
+                    if self._token is None
+                    else (
+                        "Configured GITHUB_TOKEN quota is exhausted; wait for reset "
+                        "or rotate token."
+                    )
+                )
+                msg = (
+                    f"GitHub API rate limit or access denied (HTTP {status}, "
+                    f"{', '.join(details)}). {auth_hint}"
+                )
+            else:
+                reason = f": {api_msg}" if api_msg else ""
+                msg = (
+                    f"GitHub API rate limit or access denied (HTTP {status}, "
+                    f"{', '.join(details)}) due to repository access restrictions{reason}."
+                )
+
+            raise GitHubClientError(
+                msg,
+                status_code=status,
+                retryable=False,
+                allow_replan=False,
+                rate_limit_remaining=remaining_val,
+                retry_after_seconds=retry_after,
+                rate_limit_reset_at=reset_iso,
+            )
+
+        detail = f": {api_msg}" if api_msg else ""
+        raise GitHubClientError(
+            f"GitHub API request failed with HTTP {status}{detail}",
+            status_code=status,
+            retryable=status >= 500,
+            allow_replan=status >= 500,
+        )
 
     async def get_metadata(self, repository_url: str) -> GitHubRepoMetadata:
         """Fetch and validate repository metadata from the GitHub REST API."""
@@ -136,10 +276,19 @@ class GitHubClient:
         try:
             async with self._build_client() as client:
                 response = await client.get(url, headers=self._api_headers())
+                wait_s = self._transient_rate_limit_wait(response)
+                if wait_s is not None:
+                    logger.info("GitHub metadata throttled; respecting Retry-After=%.1fs", wait_s)
+                    await self._sleep_fn(wait_s)
+                    response = await client.get(url, headers=self._api_headers())
         except httpx.TimeoutException as exc:
-            raise GitHubClientError(f"Timed out fetching GitHub metadata: {exc}") from exc
+            raise GitHubClientError(
+                f"Timed out fetching GitHub metadata: {exc}", retryable=True
+            ) from exc
         except httpx.HTTPError as exc:
-            raise GitHubClientError(f"Network error fetching GitHub metadata: {exc}") from exc
+            raise GitHubClientError(
+                f"Network error fetching GitHub metadata: {exc}", retryable=True
+            ) from exc
 
         self._raise_for_status(response, f"Repository '{parts.owner}/{parts.repo}'")
 
@@ -214,13 +363,26 @@ class GitHubClient:
 
         try:
             async with self._build_client() as client:
-                # Follow at most 2 allowlisted HTTPS redirects without forwarding auth headers.
-                for _hop in range(3):
+                # Follow at most 2 allowlisted HTTPS redirects without forwarding auth headers,
+                # allowing at most one bounded Retry-After wait for short secondary rate limits.
+                did_throttle_wait = False
+                hops_used = 0
+                while hops_used < 3:
                     async with client.stream("GET", current_url, headers=headers) as response:
                         if response.status_code in (301, 302, 303, 307, 308):
                             location = response.headers.get("Location", "")
                             current_url = self._validate_redirect_target(location)
                             headers = {"User-Agent": "CodeScout/0.1.0"}
+                            hops_used += 1
+                            continue
+
+                        wait_s = self._transient_rate_limit_wait(response)
+                        if wait_s is not None and not did_throttle_wait:
+                            did_throttle_wait = True
+                            logger.info(
+                                "GitHub archive throttled; respecting Retry-After=%.1fs", wait_s
+                            )
+                            await self._sleep_fn(wait_s)
                             continue
 
                         self._raise_for_status(response, f"Archive '{owner}/{repo}@{ref}'")

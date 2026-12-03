@@ -38,7 +38,12 @@ class GitHubMetadataTool(BaseTool):
         try:
             metadata = await self._client.get_metadata(parsed.repository_url)
         except GitHubClientError as exc:
-            raise ToolExecutionError(self.name, str(exc)) from exc
+            raise ToolExecutionError(
+                self.name,
+                str(exc),
+                retryable=exc.retryable,
+                allow_replan=exc.allow_replan,
+            ) from exc
 
         elapsed = round((time.perf_counter() - started) * 1000.0, 3)
         return ToolResult(
@@ -88,7 +93,12 @@ class GitHubAcquireTool(BaseTool):
                 metadata = await self._client.get_metadata(parsed.repository_url)
                 ref = metadata.default_branch
         except GitHubClientError as exc:
-            raise ToolExecutionError(self.name, str(exc)) from exc
+            raise ToolExecutionError(
+                self.name,
+                str(exc),
+                retryable=exc.retryable,
+                allow_replan=exc.allow_replan,
+            ) from exc
 
         workspace = self._workspace_manager.create(run_id=context.run_id)
         archive_path = workspace.root_path / "archive.zip"
@@ -106,9 +116,22 @@ class GitHubAcquireTool(BaseTool):
                 max_files=effective_max_files,
                 max_decompressed_bytes=parsed.max_decompressed_bytes,
             )
-        except (GitHubClientError, UnsafeArchiveError, OSError) as exc:
+        except GitHubClientError as exc:
             workspace.cleanup()
-            raise ToolExecutionError(self.name, str(exc)) from exc
+            raise ToolExecutionError(
+                self.name,
+                str(exc),
+                retryable=exc.retryable,
+                allow_replan=exc.allow_replan,
+            ) from exc
+        except (UnsafeArchiveError, OSError) as exc:
+            workspace.cleanup()
+            raise ToolExecutionError(
+                self.name,
+                str(exc),
+                retryable=False,
+                allow_replan=False,
+            ) from exc
         except BaseException:
             workspace.cleanup()
             raise

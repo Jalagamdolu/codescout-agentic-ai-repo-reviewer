@@ -14,8 +14,17 @@ from codescout.models.tool import ToolExecutionContext, ToolResult
 class ToolExecutionError(RuntimeError):
     """Raised when a tool encounters a recoverable or fatal execution failure."""
 
-    def __init__(self, tool_name: str, message: str) -> None:
+    def __init__(
+        self,
+        tool_name: str,
+        message: str,
+        *,
+        retryable: bool = True,
+        allow_replan: bool = True,
+    ) -> None:
         self.tool_name = tool_name
+        self.retryable = retryable
+        self.allow_replan = allow_replan
         super().__init__(f"[{tool_name}] {message}")
 
 
@@ -66,10 +75,16 @@ class BaseTool(ABC):
             )
         except ToolExecutionError as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
+            failure_data: dict[str, Any] = {}
+            if not exc.retryable:
+                failure_data["_retryable"] = False
+            if not exc.allow_replan:
+                failure_data["_allow_replan"] = False
             return ToolResult(
                 tool_name=self.name,
                 success=False,
                 summary=f"Tool '{self.name}' failed",
+                data=failure_data,
                 error=str(exc),
                 duration_ms=round(elapsed_ms, 3),
             )

@@ -4,16 +4,37 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import logging
 import os
 import stat
 import sys
+import time
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
-from codescout.models import ToolExecutionContext
+from codescout.agent import AgentOrchestrator
+from codescout.config import Settings
+from codescout.events import EventBus, TraceWriter
+from codescout.llm.base import PlannerProvider
+from codescout.logging import configure_logging, get_logger
+from codescout.models import (
+    ExecutionBudget,
+    ExecutionPlan,
+    FailurePolicy,
+    GoalIntake,
+    PlannerDecision,
+    PlanStep,
+    ReflectionContext,
+    ReflectionDecision,
+    ReplanContext,
+    ToolExecutionContext,
+)
+from codescout.models.enums import AgentState, EventType
 from codescout.services import (
     GitHubClient,
     GitHubClientError,
@@ -23,7 +44,12 @@ from codescout.services import (
     parse_github_url,
     run_subprocess,
 )
-from codescout.tools import GitHubAcquireTool, GitHubMetadataTool
+from codescout.tools import (
+    GitHubAcquireTool,
+    GitHubMetadataTool,
+    ToolRegistry,
+    register_phase2_tools,
+)
 
 
 def _build_zip_bytes(entries: dict[str, bytes], *, symlinks: list[str] | None = None) -> bytes:
@@ -453,3 +479,413 @@ async def test_run_subprocess_cancellation_terminates_process_and_tasks(tmp_path
     else:
         with pytest.raises(OSError):
             os.kill(child_pid, 0)
+
+
+class _SinglePlanPlanner(PlannerProvider):
+    provider_name = "scripted"
+
+    def __init__(self, *, max_retries: int = 3, failure_policy: FailurePolicy) -> None:
+        self._max_retries = max_retries
+        self._failure_policy = failure_policy
+        self.replan_calls = 0
+
+    async def create_plan(
+        self,
+        intake: GoalIntake,
+        tools: list[dict[str, Any]],
+        budget: ExecutionBudget,
+    ) -> PlannerDecision:
+        return PlannerDecision(
+            kind="plan",
+            plan=ExecutionPlan(
+                goal=intake.normalized_goal,
+                repository_url=intake.repository_url,
+                explanation="GitHub auth/rate-limit regression test plan",
+                steps=[
+                    PlanStep(
+                        id="fetch_metadata",
+                        tool_name="github_metadata",
+                        title="Fetch GitHub metadata",
+                        purpose="Fetch metadata",
+                        arguments={
+                            "repository_url": intake.repository_url
+                            or "https://github.com/octocat/demo"
+                        },
+                        failure_policy=self._failure_policy,
+                        max_retries=self._max_retries,
+                        critical=True,
+                    ),
+                    PlanStep(
+                        id="acquire_repo",
+                        tool_name="github_acquire",
+                        title="Download repository archive",
+                        purpose="Download zipball",
+                        depends_on=["fetch_metadata"],
+                        arguments={
+                            "repository_url": intake.repository_url
+                            or "https://github.com/octocat/demo"
+                        },
+                        failure_policy=FailurePolicy.RETRY_AND_ABORT,
+                        max_retries=self._max_retries,
+                        critical=True,
+                    ),
+                ],
+            ),
+            rationale="Ready",
+        )
+
+    async def replan(
+        self,
+        context: ReplanContext,
+        tools: list[dict[str, Any]],
+        budget: ExecutionBudget,
+    ) -> PlannerDecision:
+        self.replan_calls += 1
+        return PlannerDecision(
+            kind="clarify",
+            clarification_question="Provide another repo",
+            rationale="Replan called",
+        )
+
+    async def reflect(
+        self,
+        context: ReflectionContext,
+        tools: list[dict[str, Any]],
+        budget: ExecutionBudget,
+    ) -> ReflectionDecision:
+        return ReflectionDecision(should_add_steps=False, rationale="Done")
+
+    async def synthesize_report(self, prompt: str) -> str:
+        return "{}"
+
+
+async def test_settings_github_token_passed_to_metadata_and_acquire_without_leaks(
+    tmp_path: Path,
+) -> None:
+    """Settings.github_token flows as Bearer auth to both api.github.com endpoints only."""
+    token = "ghp_" + "ValidTokenSecret1234567890"
+    zip_bytes = _build_zip_bytes({"octocat-demo-123/main.py": b"x = 1\n"})
+    auth_seen: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_seen.append((request.url.host, request.url.path, request.headers.get("Authorization")))
+        if request.url.path == "/repos/octocat/demo":
+            return httpx.Response(
+                200,
+                json={"full_name": "octocat/demo", "default_branch": "main"},
+            )
+        if request.url.path == "/repos/octocat/demo/zipball/main":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://codeload.github.com/octocat/demo/legacy.zip/main"},
+            )
+        if request.url.host == "codeload.github.com":
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404)
+
+    cfg = Settings(
+        _env_file=None,
+        GITHUB_TOKEN=token,
+        CODESCOUT_WORKSPACE_DIR=tmp_path / "ws",
+        CODESCOUT_TRACE_DIR=tmp_path / "tr",
+    )
+    reg = ToolRegistry()
+    gh_client = GitHubClient(
+        token=cfg.github_token.get_secret_value() if cfg.github_token else None,
+        transport=httpx.MockTransport(handler),
+    )
+    register_phase2_tools(reg, settings=cfg, github_client=gh_client)
+
+    ctx = ToolExecutionContext(run_id="auth-ok-run")
+    meta_res = await reg.get("github_metadata").safe_execute(
+        {"repository_url": "https://github.com/octocat/demo"}, ctx
+    )
+    acq_res = await reg.get("github_acquire").safe_execute(
+        {"repository_url": "https://github.com/octocat/demo"}, ctx
+    )
+    assert meta_res.success is True
+    assert acq_res.success is True
+    assert auth_seen == [
+        ("api.github.com", "/repos/octocat/demo", f"Bearer {token}"),
+        ("api.github.com", "/repos/octocat/demo", f"Bearer {token}"),
+        ("api.github.com", "/repos/octocat/demo/zipball/main", f"Bearer {token}"),
+        ("codeload.github.com", "/octocat/demo/legacy.zip/main", None),
+    ]
+    WorkspaceManager(cfg.codescout_workspace_dir).from_existing(
+        acq_res.data["workspace_path"]
+    ).cleanup()
+
+
+async def test_missing_or_blank_github_token_makes_unauthenticated_requests(
+    tmp_path: Path,
+) -> None:
+    """Missing/whitespace token omits Authorization header cleanly and succeeds on public repo."""
+    zip_bytes = _build_zip_bytes({"octocat-pub-123/README.md": b"hi\n"})
+    headers_seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        headers_seen.append(request.headers.get("Authorization"))
+        if request.url.path == "/repos/octocat/pub":
+            return httpx.Response(200, json={"full_name": "octocat/pub", "default_branch": "main"})
+        if request.url.path == "/repos/octocat/pub/zipball/main":
+            return httpx.Response(200, content=zip_bytes)
+        return httpx.Response(404)
+
+    client = GitHubClient(token="   ", transport=httpx.MockTransport(handler))
+    meta = await client.get_metadata("https://github.com/octocat/pub")
+    assert meta.default_branch == "main"
+    nbytes = await client.download_archive("octocat", "pub", "main", tmp_path / "out.zip")
+    assert nbytes == len(zip_bytes)
+    assert headers_seen == [None, None]
+
+
+async def test_github_invalid_token_quota_exhausted_and_private_repo_errors(
+    tmp_path: Path,
+) -> None:
+    """Distinguish 401 invalid creds, 403 exhausted quota, 403 private repo, and 404."""
+    reset_epoch = int(time.time()) + 1800
+
+    # 1. Invalid token (HTTP 401)
+    c401 = GitHubClient(
+        token="ghp_bad_" + "x" * 20,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(401, json={"message": "Bad credentials"})
+        ),
+    )
+    with pytest.raises(GitHubClientError) as exc401:
+        await c401.get_metadata("https://github.com/octocat/demo")
+    assert exc401.value.status_code == 401
+    assert exc401.value.retryable is False
+    assert exc401.value.allow_replan is False
+    assert "authentication failed" in str(exc401.value).lower()
+
+    # 2. Exhausted quota unauthenticated (HTTP 403, X-RateLimit-Remaining: 0)
+    c403_quota = GitHubClient(
+        token=None,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                403,
+                headers={
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(reset_epoch),
+                },
+                json={"message": "API rate limit exceeded"},
+            )
+        ),
+    )
+    with pytest.raises(GitHubClientError) as exc403q:
+        await c403_quota.get_metadata("https://github.com/octocat/demo")
+    assert exc403q.value.status_code == 403
+    assert exc403q.value.retryable is False
+    assert exc403q.value.allow_replan is False
+    assert exc403q.value.rate_limit_remaining == 0
+    assert "remaining=0" in str(exc403q.value)
+    assert "GITHUB_TOKEN" in str(exc403q.value)
+    assert "reset=" in str(exc403q.value)
+
+    # 3. Private repository / access restricted (HTTP 403, remaining > 0)
+    c403_priv = GitHubClient(
+        token="ghp_valid_" + "x" * 20,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                403,
+                headers={"X-RateLimit-Remaining": "4999"},
+                json={"message": "Resource not accessible by personal access token"},
+            )
+        ),
+    )
+    with pytest.raises(GitHubClientError) as exc403p:
+        await c403_priv.get_metadata("https://github.com/org/private-repo")
+    assert exc403p.value.retryable is False
+    assert "repository access restrictions" in str(exc403p.value)
+
+    # 4. Repository not found (HTTP 404) stays replan-eligible
+    c404 = GitHubClient(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(404, json={"message": "Not Found"})
+        ),
+    )
+    with pytest.raises(GitHubClientError) as exc404:
+        await c404.get_metadata("https://github.com/octocat/missing")
+    assert exc404.value.status_code == 404
+    assert exc404.value.retryable is False
+    assert exc404.value.allow_replan is True
+
+
+async def test_github_bounded_retry_after_and_no_infinite_retries(tmp_path: Path) -> None:
+    """Short Retry-After retries at most once; exhausted/large Retry-After fails immediately."""
+    slept: list[float] = []
+    calls = {"count": 0}
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    def transient_handler(_req: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "1", "X-RateLimit-Remaining": "5"},
+                json={"message": "secondary rate limit"},
+            )
+        return httpx.Response(200, json={"full_name": "octocat/demo", "default_branch": "main"})
+
+    c_short = GitHubClient(
+        transport=httpx.MockTransport(transient_handler),
+        max_rate_limit_wait_seconds=2.0,
+        sleep_fn=fake_sleep,
+    )
+    meta = await c_short.get_metadata("https://github.com/octocat/demo")
+    assert meta.default_branch == "main"
+    assert calls["count"] == 2
+    assert slept == [1.0]
+
+    # Persistent 429 must never loop more than 2 attempts even with short Retry-After.
+    persist_calls = {"count": 0}
+
+    def always_429(_req: httpx.Request) -> httpx.Response:
+        persist_calls["count"] += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "1", "X-RateLimit-Remaining": "5"},
+            json={"message": "rate limit"},
+        )
+
+    c_persist = GitHubClient(
+        transport=httpx.MockTransport(always_429),
+        max_rate_limit_wait_seconds=2.0,
+        sleep_fn=fake_sleep,
+    )
+    with pytest.raises(GitHubClientError) as exc429:
+        await c_persist.get_metadata("https://github.com/octocat/demo")
+    assert persist_calls["count"] == 2
+    assert exc429.value.retryable is False
+    assert "retry_after=1s" in str(exc429.value)
+
+
+async def test_github_archive_rate_limit_after_metadata_success_cleans_workspace(
+    tmp_path: Path,
+) -> None:
+    """Metadata 200 followed by zipball 403 fails cleanly and cleans up temporary workspace."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/repos/octocat/demo":
+            return httpx.Response(200, json={"full_name": "octocat/demo", "default_branch": "main"})
+        return httpx.Response(
+            403,
+            headers={"X-RateLimit-Remaining": "0"},
+            json={"message": "API rate limit exceeded"},
+        )
+
+    ws_mgr = WorkspaceManager(tmp_path / "ws")
+    client = GitHubClient(transport=httpx.MockTransport(handler))
+    acq_tool = GitHubAcquireTool(client, ws_mgr)
+    ctx = ToolExecutionContext(run_id="run-zip-fail")
+    res = await acq_tool.safe_execute({"repository_url": "https://github.com/octocat/demo"}, ctx)
+    assert res.success is False
+    assert "remaining=0" in (res.error or "")
+    assert res.data.get("_retryable") is False
+    assert list((tmp_path / "ws").iterdir()) == []
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429])
+async def test_orchestrator_does_not_retry_or_replan_permanent_github_failures(
+    tmp_path: Path, status_code: int
+) -> None:
+    """Permanent 401/403/429 GitHub failures attempt once without retries or LLM replan."""
+    http_calls = {"count": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        http_calls["count"] += 1
+        return httpx.Response(
+            status_code,
+            headers={"X-RateLimit-Remaining": "0"} if status_code in (403, 429) else {},
+            json={"message": "blocked"},
+        )
+
+    ws_mgr = WorkspaceManager(tmp_path / f"ws_{status_code}")
+    reg = ToolRegistry()
+    gh_client = GitHubClient(token="ghp_test_" + "z" * 20, transport=httpx.MockTransport(handler))
+    register_phase2_tools(reg, workspace_manager=ws_mgr, github_client=gh_client)
+
+    planner = _SinglePlanPlanner(max_retries=3, failure_policy=FailurePolicy.RETRY_AND_REPLAN)
+    bus = EventBus()
+    orch = AgentOrchestrator(
+        planner=planner,
+        registry=reg,
+        event_bus=bus,
+        workspace_manager=ws_mgr,
+    )
+    res = await orch.run("Review https://github.com/octocat/demo", run_id=f"perm-{status_code}")
+
+    assert res.final_state == AgentState.FAILED
+    assert http_calls["count"] == 1
+    assert planner.replan_calls == 0
+    assert not any(ev.event_type == EventType.STEP_RETRIED for ev in bus.history)
+    assert not any(ev.event_type == EventType.REPLANNING for ev in bus.history)
+
+
+async def test_github_token_never_leaks_in_logs_sse_traces_or_reports(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Configured GITHUB_TOKEN is scrubbed from logs, EventBus SSE, trace.jsonl, and reports."""
+    secret_tok = "ghp_UnitSecretTokenNeverLeak987654321"
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"message": f"Bad credentials for {secret_tok}"},
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        GITHUB_TOKEN=secret_tok,
+        CODESCOUT_WORKSPACE_DIR=tmp_path / "ws",
+        CODESCOUT_TRACE_DIR=tmp_path / "traces",
+        CODESCOUT_LOG_LEVEL="DEBUG",
+        CODESCOUT_LOG_FORMAT="json",
+    )
+    configure_logging(
+        level="DEBUG",
+        log_format="json",
+        secrets=cfg.configured_secret_values(),
+    )
+    try:
+        trace_path = tmp_path / "traces" / "leak-run" / "trace.jsonl"
+        secrets = tuple(cfg.configured_secret_values())
+        writer = TraceWriter(trace_path, secrets=secrets)
+        bus = EventBus(trace_writer=writer, secrets=secrets)
+        ws_mgr = WorkspaceManager(tmp_path / "ws")
+        reg = ToolRegistry()
+        gh_client = GitHubClient(token=secret_tok, transport=httpx.MockTransport(handler))
+        register_phase2_tools(reg, settings=cfg, workspace_manager=ws_mgr, github_client=gh_client)
+
+        planner = _SinglePlanPlanner(max_retries=1, failure_policy=FailurePolicy.RETRY_AND_ABORT)
+        orch = AgentOrchestrator(
+            planner=planner,
+            registry=reg,
+            event_bus=bus,
+            secrets=secrets,
+            workspace_manager=ws_mgr,
+        )
+        res = await orch.run("Review https://github.com/octocat/demo", run_id="leak-run")
+        get_logger("test.github").error("Simulated error echoing %s", secret_tok)
+
+        assert res.final_state == AgentState.FAILED
+        captured_logs = capsys.readouterr().out
+        trace_text = trace_path.read_text(encoding="utf-8")
+        report_json = res.report.model_dump_json()
+        sse_dump = json.dumps([ev.model_dump(mode="json") for ev in bus.history])
+
+        assert secret_tok not in captured_logs
+        assert secret_tok not in trace_text
+        assert secret_tok not in report_json
+        assert secret_tok not in (res.markdown_report or "")
+        assert secret_tok not in sse_dump
+    finally:
+        # Reset root package logger handlers/filters cleanly for downstream tests
+        pkg_logger = logging.getLogger("codescout")
+        for h in list(pkg_logger.handlers):
+            pkg_logger.removeHandler(h)
+        pkg_logger.filters.clear()

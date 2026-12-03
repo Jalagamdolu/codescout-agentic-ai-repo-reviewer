@@ -22,7 +22,7 @@ from codescout.agent import (
     validate_user_input,
 )
 from codescout.events import EventBus
-from codescout.llm.base import PlannerProvider
+from codescout.llm.base import PlannerProvider, PlannerProviderError
 from codescout.models.agent import (
     ExecutionBudget,
     GoalIntake,
@@ -773,3 +773,161 @@ def test_validate_user_input_helper_limits() -> None:
     assert validate_user_input("  FAST  ", choices=["fast", "deep"]) == "fast"
     coord = UserInputCoordinator()
     assert not coord.has_pending("nonexistent")
+
+
+@pytest.mark.asyncio
+async def test_missing_repo_url_clarifies_instead_of_failing_when_planner_errors(
+    tmp_path: Path,
+) -> None:
+    """Missing repo URL pauses for clarification even if initial planning raises ProviderError."""
+
+    class _ProviderFailUntilUrlPlanner(PlannerProvider):
+        provider_name = "failing_without_url"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def create_plan(
+            self,
+            intake: GoalIntake,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> PlannerDecision:
+            self.calls += 1
+            if intake.repository_url is None:
+                raise PlannerProviderError("Provider 'gemini' API key is not configured")
+            return PlannerDecision(
+                kind="plan",
+                plan=ExecutionPlan(
+                    goal=intake.normalized_goal,
+                    repository_url=intake.repository_url,
+                    explanation="Resumed plan after clarification",
+                    steps=[
+                        PlanStep(
+                            id="s1",
+                            tool_name="probe_a",
+                            title="Run probe",
+                            purpose="Verify tool runs after URL clarification",
+                        )
+                    ],
+                ),
+                rationale="Repository URL provided",
+            )
+
+        async def replan(
+            self,
+            context: ReplanContext,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> PlannerDecision:
+            return PlannerDecision(kind="clarify", clarification_question="Help?")
+
+        async def reflect(
+            self,
+            context: ReflectionContext,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> ReflectionDecision:
+            return ReflectionDecision(should_add_steps=False, rationale="Done")
+
+        async def synthesize_report(self, prompt: str) -> str:
+            return "{}"
+
+    planner = _ProviderFailUntilUrlPlanner()
+    orch, probe_a, _, _, bus = _setup_test_orchestrator(tmp_path, planner=planner)
+    run_id = f"missing-url-fallback-{uuid4().hex[:8]}"
+
+    task = asyncio.create_task(
+        orch.run(
+            "Please review my Python project for security and lint issues",
+            run_id=run_id,
+            wait_for_user_input=True,
+        )
+    )
+    for _ in range(50):
+        if orch.user_input.has_pending(run_id):
+            break
+        await asyncio.sleep(0.01)
+
+    assert orch.user_input.has_pending(run_id)
+    qid = orch.user_input.pending_question_id(run_id)
+    assert qid is not None
+    orch.submit_user_input(run_id, "https://github.com/octocat/Hello-World", question_id=qid)
+
+    result = await task
+    assert result.final_state == AgentState.COMPLETED
+    assert planner.calls == 2
+    assert len(probe_a.calls) == 1
+    event_types = [e.event_type for e in _run_events(bus, run_id)]
+    assert EventType.USER_INPUT_REQUIRED in event_types
+    assert EventType.USER_INPUT_RECEIVED in event_types
+    assert EventType.RUN_FAILED not in event_types
+
+
+@pytest.mark.asyncio
+async def test_missing_repo_url_coerces_unexpected_plan_into_clarification(
+    tmp_path: Path,
+) -> None:
+    """Ambiguous goal with no repository URL requests clarification even if LLM returns a plan."""
+
+    class _HallucinatingPlanPlanner(PlannerProvider):
+        provider_name = "unexpected_plan"
+
+        async def create_plan(
+            self,
+            intake: GoalIntake,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> PlannerDecision:
+            return PlannerDecision(
+                kind="plan",
+                plan=ExecutionPlan(
+                    goal=intake.normalized_goal,
+                    repository_url=intake.repository_url,
+                    explanation="Assumed plan without URL",
+                    steps=[
+                        PlanStep(
+                            id="s1",
+                            tool_name="probe_a",
+                            title="Run probe",
+                            purpose="Should not run until repository URL is known",
+                        )
+                    ],
+                ),
+                rationale="Tried to proceed without URL",
+            )
+
+        async def replan(
+            self,
+            context: ReplanContext,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> PlannerDecision:
+            return PlannerDecision(kind="clarify", clarification_question="Help?")
+
+        async def reflect(
+            self,
+            context: ReflectionContext,
+            tools: list[dict[str, Any]],
+            budget: ExecutionBudget,
+        ) -> ReflectionDecision:
+            return ReflectionDecision(should_add_steps=False, rationale="Done")
+
+        async def synthesize_report(self, prompt: str) -> str:
+            return "{}"
+
+    orch, probe_a, _, _, bus = _setup_test_orchestrator(
+        tmp_path, planner=_HallucinatingPlanPlanner()
+    )
+    run_id = f"missing-url-coerce-{uuid4().hex[:8]}"
+
+    result = await orch.run(
+        "Please review my Python project for security and lint issues",
+        run_id=run_id,
+        wait_for_user_input=False,
+    )
+    assert result.final_state == AgentState.AWAITING_USER_INPUT
+    assert result.clarification_question is not None
+    assert "github.com" in result.clarification_question.lower()
+    assert len(probe_a.calls) == 0
+    assert any(e.event_type == EventType.USER_INPUT_REQUIRED for e in _run_events(bus, run_id))
