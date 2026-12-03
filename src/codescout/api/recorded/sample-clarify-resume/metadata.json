@@ -1,0 +1,13 @@
+{
+  "run_id": "sample-clarify-resume",
+  "title": "Sample 3: Ambiguous Goal Clarification & Resume",
+  "description": "Initial planning pauses at AWAITING_USER_INPUT and resumes after repository clarification.",
+  "goal": "Please review my Python project for security and dependency risks",
+  "status": "completed",
+  "recorded_at": "2026-12-03T04:34:54.451652+00:00",
+  "model": "deterministic_fake (offline reference run)",
+  "provider": "deterministic_fake",
+  "event_count": 47,
+  "finding_count": 5,
+  "is_recorded": true
+}

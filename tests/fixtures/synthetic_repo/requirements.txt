@@ -1,0 +1,6 @@
+# SYNTHETIC TEST DATA ONLY — dependency manifest for OSV.dev parser & lookup tests
+requests==2.31.0
+urllib3==1.26.5
+flask>=3.0.0
+# Commented out: django==4.2.0
+

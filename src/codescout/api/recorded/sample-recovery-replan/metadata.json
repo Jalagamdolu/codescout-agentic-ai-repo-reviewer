@@ -1,0 +1,13 @@
+{
+  "run_id": "sample-recovery-replan",
+  "title": "Sample 2: Typo Replanning & Retry Recovery",
+  "description": "Transient fault retry plus 404 repository typo replanning to verified target.",
+  "goal": "Security review of https://github.com/octocat/Hello-Wrld",
+  "status": "completed",
+  "recorded_at": "2026-12-03T04:34:53.922507+00:00",
+  "model": "deterministic_fake (offline reference run)",
+  "provider": "deterministic_fake",
+  "event_count": 57,
+  "finding_count": 5,
+  "is_recorded": true
+}

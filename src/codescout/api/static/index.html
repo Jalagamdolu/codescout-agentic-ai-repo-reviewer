@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CodeScout — Agentic AI Repository Reviewer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="container top-bar-inner">
+      <div class="brand">
+        <span class="brand-badge">CS</span>
+        <div>
+          <h1>CodeScout</h1>
+          <p class="subtitle">CodeScout Repository Reviewer API &mdash; Plan-and-Execute Agent UI</p>
+        </div>
+      </div>
+      <div class="top-meta">
+        <span id="health-pill" class="pill pill-muted">Checking service...</span>
+        <span id="run-origin-pill" class="pill pill-muted">IDLE</span>
+        <span id="sse-status-pill" class="pill pill-muted">SSE: Idle</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-layout">
+    <section id="mode-banner" class="banner hidden" aria-live="polite"></section>
+    <section id="error-banner" class="banner banner-error hidden" role="alert"></section>
+
+    <section id="goal-section" class="card">
+      <div class="card-header">
+        <h2>Start Repository Review</h2>
+        <div class="preset-group" aria-label="Example goals">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm preset-btn"
+            data-goal="Security review of https://github.com/octocat/Hello-World focusing on vulnerabilities and dependencies"
+            data-repo="https://github.com/octocat/Hello-World"
+          >Security Sample</button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm preset-btn"
+            data-goal="Full code quality, complexity, security, and dependency review of https://github.com/octocat/Hello-World"
+            data-repo="https://github.com/octocat/Hello-World"
+          >Full Review Sample</button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm preset-btn"
+            data-goal="Please review my Python project for security and lint issues"
+            data-repo=""
+          >Clarification Sample</button>
+        </div>
+      </div>
+
+      <form id="run-form" novalidate>
+        <div class="field">
+          <label for="goal-input">Review Goal <span class="required">*</span></label>
+          <textarea
+            id="goal-input"
+            name="goal"
+            rows="3"
+            maxlength="4000"
+            required
+            placeholder="Describe what to review, e.g. Security and dependency review of https://github.com/owner/repo"
+          ></textarea>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="repo-url-input">GitHub Repository URL <span class="opt">(optional)</span></label>
+            <input
+              id="repo-url-input"
+              name="repo_url"
+              type="url"
+              maxlength="300"
+              placeholder="https://github.com/owner/repo"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="field">
+            <label for="timeout-input">Clarification Wait Timeout (s)</label>
+            <input
+              id="timeout-input"
+              name="user_input_timeout_seconds"
+              type="number"
+              min="1"
+              max="300"
+              step="1"
+              value="60"
+            />
+          </div>
+
+          <div class="field">
+            <label for="fault-select">Optional Fault Injection</label>
+            <select id="fault-select" name="fault_preset">
+              <option value="">None (normal execution)</option>
+              <option value="github_metadata:timeout:1">github_metadata:timeout:1</option>
+              <option value="github_acquire:error:1">github_acquire:error:1</option>
+              <option value="ruff_analyze:malformed:1">ruff_analyze:malformed:1</option>
+            </select>
+          </div>
+        </div>
+
+        <details class="byok-box">
+          <summary>Optional Bring-Your-Own-Key (BYOK) Credentials</summary>
+          <p class="hint">
+            Keys are held in memory only for a single run, cleared from this form on submit, and never stored, returned, or logged.
+          </p>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="gemini-key-input">Gemini API Key <span class="opt">(optional)</span></label>
+              <input
+                id="gemini-key-input"
+                name="gemini_api_key"
+                type="password"
+                maxlength="512"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="AIza..."
+              />
+            </div>
+            <div class="field">
+              <label for="groq-key-input">Groq API Key <span class="opt">(optional)</span></label>
+              <input
+                id="groq-key-input"
+                name="groq_api_key"
+                type="password"
+                maxlength="512"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="gsk_..."
+              />
+            </div>
+          </div>
+        </details>
+
+        <div class="actions-row">
+          <div class="actions-left">
+            <button id="submit-run-btn" type="submit" class="btn btn-primary">Start Live Review</button>
+            <button id="cancel-run-btn" type="button" class="btn btn-danger" disabled>Cancel Run</button>
+            <button id="reconnect-sse-btn" type="button" class="btn btn-secondary" disabled>Reconnect Stream</button>
+          </div>
+          <div class="actions-right">
+            <label for="trace-file-input" class="btn btn-secondary btn-file">
+              Load Recorded Trace (.jsonl)
+            </label>
+            <input id="trace-file-input" type="file" accept=".jsonl,.json,.txt" class="sr-only" />
+          </div>
+        </div>
+      </form>
+
+      <div id="recorded-demos-section" class="recorded-box hidden">
+        <div class="recorded-head">
+          <h3>Shipped Recorded Demo Runs</h3>
+          <span class="pill pill-warn">Deterministic Offline Captures</span>
+        </div>
+        <div id="recorded-demos-list" class="recorded-list"></div>
+      </div>
+    </section>
+
+    <section id="clarification-section" class="card card-warning hidden" aria-live="polite">
+      <div class="card-header">
+        <h2>Clarification Required</h2>
+        <span id="clarification-qid-pill" class="pill pill-warn">AWAITING_USER_INPUT</span>
+      </div>
+      <p id="clarification-question" class="clarification-question"></p>
+      <div id="clarification-choices" class="choices-row hidden"></div>
+      <form id="answer-form" class="answer-form" novalidate>
+        <input
+          id="answer-input"
+          type="text"
+          maxlength="2000"
+          autocomplete="off"
+          placeholder="Enter your clarification answer..."
+        />
+        <button id="submit-answer-btn" type="submit" class="btn btn-primary">Submit Answer</button>
+      </form>
+    </section>
+
+    <section id="run-summary-bar" class="card summary-strip hidden">
+      <div class="strip-item">
+        <span class="strip-label">Run ID</span>
+        <code id="active-run-id">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">Agent State</span>
+        <span id="agent-state-pill" class="pill pill-muted">idle</span>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">Plan ID</span>
+        <code id="active-plan-id">-</code>
+      </div>
+      <div class="strip-item">
+        <span class="strip-label">Progress</span>
+        <span id="step-progress-text">0 / 0 steps</span>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <section id="plan-section" class="card">
+        <div class="card-header">
+          <h2>Execution Plan &amp; Step Status</h2>
+          <span id="plan-meta-pill" class="pill pill-muted">No active plan</span>
+        </div>
+        <div id="plan-empty" class="empty-state">
+          Submit a repository review goal or load a recorded trace to view planned steps before execution.
+        </div>
+        <div id="plan-table-wrap" class="table-wrap hidden">
+          <table class="plan-table">
+            <thead>
+              <tr>
+                <th>Step</th>
+                <th>Tool</th>
+                <th>Details &amp; Dependencies</th>
+                <th>Status</th>
+                <th>Activity / Latency</th>
+              </tr>
+            </thead>
+            <tbody id="plan-steps-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="events-section" class="card">
+        <div class="card-header">
+          <h2>Execution Trace (SSE)</h2>
+          <span id="event-count-pill" class="pill pill-muted">0 events</span>
+        </div>
+        <div id="events-empty" class="empty-state">
+          Live events from the backend EventBus will appear here as the run executes.
+        </div>
+        <ul id="event-log" class="event-log hidden" aria-live="polite"></ul>
+      </section>
+    </div>
+
+    <section id="report-section" class="card">
+      <div class="card-header">
+        <h2>Validated Review Report</h2>
+        <div class="tab-bar">
+          <button type="button" class="tab-btn active" data-tab="findings">Findings &amp; Summary</button>
+          <button type="button" class="tab-btn" data-tab="markdown">Markdown View</button>
+          <button type="button" class="tab-btn" data-tab="json">Structured JSON</button>
+          <button id="download-json-btn" type="button" class="btn btn-secondary btn-sm" disabled>Download JSON</button>
+          <button id="download-markdown-btn" type="button" class="btn btn-secondary btn-sm" disabled>Download Markdown</button>
+          <a id="download-trace-link" class="btn btn-secondary btn-sm disabled-link" href="#">Download Trace (.jsonl)</a>
+        </div>
+      </div>
+
+      <div id="report-empty" class="empty-state">
+        The final report will render automatically when the run reaches a terminal state.
+      </div>
+
+      <div id="report-content" class="hidden">
+        <div id="metrics-row" class="metrics-grid"></div>
+        <div id="tab-panel-findings" class="tab-panel">
+          <div class="report-block">
+            <h3>Executive Summary</h3>
+            <p id="report-summary-text" class="summary-copy"></p>
+          </div>
+          <div id="assumptions-block" class="report-block hidden">
+            <h3>Assumptions &amp; Limitations</h3>
+            <ul id="assumptions-list" class="clean-list"></ul>
+          </div>
+          <div class="report-block">
+            <h3>Verified Findings (<span id="findings-count-label">0</span>)</h3>
+            <div id="findings-container" class="findings-list"></div>
+          </div>
+          <div class="report-block">
+            <h3>Grounded Recommendations (<span id="recommendations-count-label">0</span>)</h3>
+            <div id="recommendations-container" class="recommendations-list"></div>
+          </div>
+        </div>
+
+        <div id="tab-panel-markdown" class="tab-panel hidden">
+          <div id="markdown-rendered" class="markdown-view"></div>
+        </div>
+
+        <div id="tab-panel-json" class="tab-panel hidden">
+          <pre id="json-rendered" class="code-block"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

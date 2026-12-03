@@ -1,0 +1,13 @@
+{
+  "run_id": "sample-happy-path",
+  "title": "Sample 1: Full Repository Review",
+  "description": "Full security, lint, complexity, and dependency analysis with reflection.",
+  "goal": "Full security, code quality, complexity, and dependency review of https://github.com/octocat/Hello-World",
+  "status": "completed",
+  "recorded_at": "2026-12-03T04:34:53.365350+00:00",
+  "model": "deterministic_fake (offline reference run)",
+  "provider": "deterministic_fake",
+  "event_count": 37,
+  "finding_count": 5,
+  "is_recorded": true
+}
